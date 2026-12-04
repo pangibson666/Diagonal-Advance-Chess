@@ -207,7 +207,7 @@ details summary{min-height:30px}
       <li>分數以「輪到的一方」來看，+1.00 約等於多一顆棋子；棋盤左邊的條則固定以藍方（下）對紅方（上）顯示。</li>
       <li>「勝 N」：這步之後最多 N 手（雙方各走一次算兩手）必勝；「敗 N」：最晚第 N 手被對方贏。排序：必勝越快越好，必敗撐越久越好。</li>
       <li>評估：子力、前進、底線守備、機動性、被吃威脅，以及攔不住的「自由兵」賽跑（含先後手與奇偶限制）。</li>
-      <li>載入 book.cpp 產生的開局庫後，庫裡有的局面會先顯示庫的結果（橘色「開局庫」），即時分析算得比庫深時自動換成即時結果。</li>
+      <li>載入 book.cpp 產生的開局庫後，庫裡有的局面會先顯示庫的結果（橘色「開局庫」），開局庫的結果會直接寫進分析引擎的記憶，所以分析會從開局庫的深度接著往下算，不會從頭重算。</li>
       <li>分析一直跑到全部招法證明勝負或你關掉為止；算過的局面都留在記憶裡，走下一步後會直接接著用。</li>
     </ul></details>
 </section>
@@ -496,6 +496,29 @@ P.remainingBound=function(){let t=0;const b=this.board,N=this.N;
   for(let i=0;i<this.dark.length;i++){const sq=this.dark[i],v=b[sq];
     if(v===1)t+=N-2-this.row[sq];else if(v===2)t+=this.row[sq]-1;}
   t+=1;if(this.noMove===1)t=t*2+2;return t;};
+// position key shared with book.cpp: dark squares (0/1/2), side, last1, last2 (n = none), pass
+P.key=function(){let k='';const b=this.board,d=this.dark;for(let i=0;i<d.length;i++)k+=b[d[i]];
+  return k+this.side+(this.last[1]<0?'n':this.last[1])+(this.last[2]<0?'n':this.last[2])+this.passFlag;};
+P.loadKey=function(k){const d=this.dark,b=new Int8Array(this.S);for(let i=0;i<d.length;i++)b[d[i]]=k.charCodeAt(i)-48;
+  const o=d.length,L=c=>c==='n'?-1:+c;this.load(b,+k[o],L(k[o+1]),L(k[o+2]),+k[o+3]);};
+// Write everything an opening book knows about the subtree below the current position into the TT as exact
+// entries, so iterative deepening jumps straight past the book's depth instead of recomputing it.
+P.seedBook=function(book){
+  const rootKey=this.key(),seen=new Set(),stack=[rootKey];let count=0;
+  while(stack.length){const k=stack.pop();if(seen.has(k))continue;seen.add(k);
+    const raw=book.get(k);if(!raw)continue;
+    const sp=raw.indexOf(' '),eff=+raw.slice(0,sp),list=raw.slice(sp+1);
+    this.loadKey(k);let best=-INF,bm=-1;
+    for(const t of list.split(',')){if(!t)continue;const c=t.indexOf(':'),m=+t.slice(0,c),v=+t.slice(c+1);
+      if(v>best){best=v;bm=m;}
+      if(this.isWin(m,this.side))continue;
+      this.make(m);
+      const cv=v>MATE_TH?-(v+1):v<-MATE_TH?-(v-1):-v;
+      this.ttStore(eff-1,cv,1,-1,0);count++;
+      const ck=this.key();if(book.has(ck)&&!seen.has(ck))stack.push(ck);
+      this.unmake();}
+    if(bm>=0){this.ttStore(eff,best,1,bm,0);count++;}}
+  this.loadKey(rootKey);return count;};
 P.rootMoves=function(){const n=this.genMoves(this.side,this.mv,0);const r=[];
   for(let i=0;i<n;i++)r.push(this.mv[i]);
   if(n===0&&this.noMove===1&&!this.passFlag)r.push(PASS);
@@ -590,7 +613,7 @@ ThinkJob.prototype.tick=function(){return{type:'tick',id:this.id,nodes:this.node
 
 // A host owns one engine + TT and runs one job at a time in short slices, so new commands are handled promptly.
 function createHost(post,sliceMs,useChannel){
-  let eng=null,job=null,busy=false,lastTick=0;
+  let eng=null,job=null,busy=false,lastTick=0,book=null;
   let kick;
   if(useChannel&&typeof MessageChannel!=='undefined'){const ch=new MessageChannel();ch.port1.onmessage=pump;kick=()=>ch.port2.postMessage(0);}
   else kick=()=>setTimeout(pump,0);
@@ -604,8 +627,15 @@ function createHost(post,sliceMs,useChannel){
   return{handle(d){
     if(d.cmd==='init'){job=null;eng=new Engine(d.N);eng.allocTT(d.ttBits||21);eng.setOptions(d.opts);}
     else if(d.cmd==='stop'){job=null;}
+    else if(d.cmd==='book'){book=null;if(d.txt){const t=d.txt,a=t.indexOf('\n'),b=t.indexOf('\n',a+1),h={};
+        for(const kv of t.slice(a+1,b).trim().split(' ')){const p=kv.split('=');h[p[0]]=+p[1];}
+        const map=new Map();let i=b+1;
+        while(i<t.length){let j=t.indexOf('\n',i);if(j<0)j=t.length;const sp=t.indexOf(' ',i);if(sp>i&&sp<j)map.set(t.slice(i,sp),t.slice(sp+1,j));i=j+1;}
+        book={h,map};}}
     else if((d.cmd==='analyze'||d.cmd==='think')&&eng){
       eng.load(Int8Array.from(d.board),d.side,d.last1,d.last2,d.pass);
+      if(d.cmd==='analyze'&&book&&book.h.size===eng.N&&book.h.parity===(eng.parity?1:0)&&book.h.nomove===eng.noMove){
+        eng.newSearch();const n=eng.seedBook(book.map);if(n)post({type:'seeded',id:d.id,count:n});}
       job=d.cmd==='analyze'?new AnalyzeJob(eng,d.id,post):new ThinkJob(eng,d.id,d.limit,post);
       if(job.done)job=null;else if(!busy){busy=true;kick();}
     }}};
@@ -643,8 +673,8 @@ function Proxy(onMsg){this.onMsg=onMsg;this.init=null;this.last=null;this.w=null
       return;}catch(e){}}
   this.toMain();}
 Proxy.prototype.toMain=function(){this.w=null;this.host=Lib.createHost(m=>this.onMsg(m),25,false);
-  if(this.init)this.host.handle(this.init);if(this.last)this.host.handle(this.last);};
-Proxy.prototype.send=function(m){if(m.cmd==='init'){this.init=m;this.last=null;}else this.last=m;
+  if(this.init)this.host.handle(this.init);if(this.bookMsg)this.host.handle(this.bookMsg);if(this.last)this.host.handle(this.last);};
+Proxy.prototype.send=function(m){if(m.cmd==='init'){this.init=m;this.last=null;}else if(m.cmd==='book')this.bookMsg=m;else this.last=m;
   if(this.w)this.w.postMessage(m);else this.host.handle(m);};
 const anaP=new Proxy(m=>onAna(m));
 const aiP={1:new Proxy(m=>onAI(1,m)),2:new Proxy(m=>onAI(2,m))};
@@ -864,7 +894,7 @@ function bindSettings(){
   $('#newBtn').onclick=newGame;
   $('#bookBtn').onclick=()=>$('#bookFile').click();
   $('#bookFile').onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=()=>loadBookText(String(r.result),f.name);r.readAsText(f);e.target.value='';};
-  $('#bookDel').onclick=()=>{BOOK=null;try{localStorage.removeItem('xjq-book');}catch(e){}bookInfo();startAnalysis();};$('#backBtn').onclick=goBack;$('#fwdBtn').onclick=goFwd;
+  $('#bookDel').onclick=()=>{BOOK=null;anaP.send({cmd:'book',txt:null});idb('delete');bookInfo();startAnalysis();};$('#backBtn').onclick=goBack;$('#fwdBtn').onclick=goFwd;
   $('#dOver').onclick=()=>resolvePending('over');$('#dSave').onclick=()=>resolvePending('save');$('#dCancel').onclick=()=>resolvePending('cancel');
   $('#swapBtn').onclick=()=>{if(!saved)return;nav(()=>{const cur=lineOf();setLine(saved);saved=cur;});};
   $('#log').addEventListener('click',e=>{const t=e.target.closest('[data-k]');if(t)jumpTo(+t.dataset.k);});
@@ -924,6 +954,7 @@ function onAna(m){
   if(m.id!==ana.id)return;
   if(m.type==='tick'){ana.nodes=m.nodes;ana.elapsed=m.elapsed;}
   else if(m.type==='move'){ana.rows.set(m.m,{m:m.m,score:m.score,depth:m.depth,proven:m.proven,pv:m.pv});if(m.depth>ana.completed)ana.prog++;}
+  else if(m.type==='seeded'){ana.seeded=m.count;}
   else if(m.type==='depth'){ana.snap=m.results;ana.completed=m.depth;ana.prog=0;ana.total=m.results.filter(r=>!r.proven).length;}
   else if(m.type==='done'){ana.status=m.reason;ana.nodes=m.nodes;ana.elapsed=m.elapsed;}
   if(!rafQ){rafQ=true;requestAnimationFrame(()=>{rafQ=false;renderAna();renderArrows();renderEval();});}}
@@ -940,6 +971,9 @@ function bestWorst(){const sn=effSnap();
   for(const r of sn){if(r.score>b.score)b=r;if(r.score<w.score)w=r;}
   return{b,w,same:b.score===w.score,n:sn.length};}
 // ---------- opening book (made by book.cpp) ----------
+function idb(op,val,cb){try{const rq=indexedDB.open('xjq',1);rq.onupgradeneeded=()=>rq.result.createObjectStore('kv');
+  rq.onsuccess=()=>{try{const st=rq.result.transaction('kv',op==='get'?'readonly':'readwrite').objectStore('kv');
+    const r=op==='get'?st.get('book'):op==='put'?st.put(val,'book'):st.delete('book');if(cb)r.onsuccess=()=>cb(r.result);}catch(e){}};}catch(e){}}
 let BOOK=null;
 function keyOf(board,side,l1,l2,pass){const N=G.N;let k='';
   for(let y=0;y<N;y++)for(let x=0;x<N;x++)if(((x+y)&1)===0)k+=board[y*N+x];
@@ -968,8 +1002,8 @@ function bookLine(m,len){const pv=[m];syncRE();RE.make(m);let made=1;
 function bookInfo(){const el=$('#bookInfo');$('#bookDel').hidden=!BOOK;
   if(!BOOK){el.textContent='';return;}
   el.textContent=BOOK.name+'（'+BOOK.map.size+' 局面'+(bookOK()?'）':'，規則或棋盤不符，未使用）');}
-function loadBookText(txt,name,quiet){try{BOOK=parseBook(txt,name);bookInfo();startAnalysis();if(!quiet)toast('已載入開局庫：'+BOOK.map.size+' 個局面');
-    try{if(txt.length<4.5e6)localStorage.setItem('xjq-book',JSON.stringify({name,txt}));}catch(e){}}
+function loadBookText(txt,name,quiet){try{BOOK=parseBook(txt,name);anaP.send({cmd:'book',txt});bookInfo();startAnalysis();if(!quiet)toast('已載入開局庫：'+BOOK.map.size+' 個局面');
+    if(!quiet)idb('put',{name,txt});}
   catch(e){toast('這不是 book.cpp 產生的開局庫檔案');}}
 const fmtN=n=>n>=1e9?(n/1e9).toFixed(2)+'G':n>=1e6?(n/1e6).toFixed(2)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':String(n);
 const MSG={off:'已關閉',over:'對局結束',invalid:'盤面需雙方都有棋子，且沒有棋子已在對方底線',nomoves:'沒有可走的棋',running:'分析中',solved:'已完全解出',maxdepth:'已達最大深度'};
@@ -978,7 +1012,8 @@ function renderEst(){
   if(a.completed||a.status==='running'){
     h+='　深度 <b>'+a.completed+'</b>'+(a.status==='running'&&a.completed?'（第 '+(a.completed+1)+' 層 '+a.prog+'/'+a.total+'）':'');
     h+='<br>節點 <b>'+fmtN(a.nodes)+'</b>　<b>'+(el/1000).toFixed(1)+'</b> s'+(el>500?'　<b>'+fmtN(Math.round(a.nodes/el*1000))+'</b>/s':'');}
-  if(useBook())h='<span class="bk">開局庫 · 深度 '+ana.book.eff+'</span>　即時分析：'+h;
+  if(useBook())h='<span class="bk">開局庫 · 深度 '+ana.book.eff+'</span>　'+h;
+  else if(ana.book)h='<span class="bk">接續開局庫（深度 '+ana.book.eff+'）</span>　'+h;
   $('#est').innerHTML=h;}
 function renderAna(){
   renderEst();
@@ -1039,8 +1074,8 @@ setInterval(()=>{if(ana.status==='running')renderEst();},500);
 // ---------- start ----------
 bindSettings();
 initEngines();
-try{const sb=JSON.parse(localStorage.getItem('xjq-book')||'null');if(sb)BOOK=parseBook(sb.txt,sb.name);}catch(e){}
 newGame();
+idb('get',null,v=>{if(v&&v.txt)loadBookText(v.txt,v.name,true);});
 }
 </script>
 </body>
